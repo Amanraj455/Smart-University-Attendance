@@ -1,6 +1,6 @@
 import streamlit as st
-from database import create_tables, DB_NAME
-import sqlite3
+from database import create_tables, get_connection
+import psycopg
 import pandas as pd
 import plotly.express as px
 import cv2
@@ -47,22 +47,15 @@ st.set_page_config(
 # DATABASE FUNCTIONS
 # ==========================================
 
-def get_connection():
-    """Open the same database file used by database.py."""
-    conn = sqlite3.connect(DB_NAME, timeout=30)
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-
 def fetch_data(query, params=()):
+    """Run a read query against Supabase and return a pandas DataFrame."""
     conn = get_connection()
-
     try:
-        return pd.read_sql_query(
-            query,
-            conn,
-            params=params
-        )
+        with conn.cursor() as cur:
+            cur.execute(query, params)
+            rows = cur.fetchall()
+            columns = [column.name for column in cur.description] if cur.description else []
+        return pd.DataFrame(rows, columns=columns)
     finally:
         conn.close()
 
@@ -97,147 +90,53 @@ def verify_password(password, stored_value):
         return False
 
 
-def add_missing_columns(conn, table_name, columns):
-    """Add absent columns without dropping or rewriting existing records."""
-    existing = {
-        row[1]
-        for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
-    }
-    for column_name, column_definition in columns.items():
-        if column_name not in existing:
-            conn.execute(
-                f"ALTER TABLE {table_name} "
-                f"ADD COLUMN {column_name} {column_definition}"
-            )
-
-
 def initialize_role_tables():
-    """Create/migrate role tables safely after the core database tables exist."""
+    """Validate the migrated Supabase schema and seed missing department names.
+
+    The ten tables were migrated already. This function deliberately does not
+    create, alter, truncate, or delete tables/records at application startup.
+    """
+    required_columns = {
+        "departments": {"department_name"},
+        "teachers": {"teacher_id", "username", "full_name", "password_hash", "department", "is_active"},
+        "teacher_subjects": {"teacher_id", "subject_id"},
+        "student_accounts": {"student_id", "password_hash", "is_active"},
+        "hods": {"hod_id", "username", "full_name", "department", "password_hash", "is_active"},
+        "audit_logs": {"log_id", "actor_role", "actor_id", "action", "target_type", "target_id", "details"},
+        "sessions": {"session_id", "subject_id", "session_date", "start_time", "section"},
+    }
     conn = get_connection()
     try:
-        # Teacher accounts. Existing teachers and password hashes are preserved.
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS teachers (
-                teacher_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                full_name TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                department TEXT NOT NULL DEFAULT 'Unassigned',
-                is_active INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        add_missing_columns(conn, "teachers", {
-            "department": "TEXT NOT NULL DEFAULT 'Unassigned'",
-            "is_active": "INTEGER NOT NULL DEFAULT 1",
-            "created_at": "TEXT"
-        })
+        with conn.cursor() as cur:
+            for table_name, expected in required_columns.items():
+                cur.execute(
+                    """SELECT column_name
+                       FROM information_schema.columns
+                       WHERE table_schema = 'public' AND table_name = %s""",
+                    (table_name,),
+                )
+                actual = {row[0] for row in cur.fetchall()}
+                missing = expected - actual
+                if missing:
+                    raise RuntimeError(
+                        f"Supabase table '{table_name}' is missing columns: {sorted(missing)}"
+                    )
 
-        # Teacher-to-subject mapping.
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS teacher_subjects (
-                teacher_id INTEGER NOT NULL,
-                subject_id TEXT NOT NULL,
-                assigned_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (teacher_id, subject_id),
-                FOREIGN KEY (teacher_id) REFERENCES teachers(teacher_id),
-                FOREIGN KEY (subject_id) REFERENCES subjects(subject_id)
-            )
-        """)
-
-        # Student login credentials remain separate from face/attendance data.
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS student_accounts (
-                student_id TEXT PRIMARY KEY,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                is_active INTEGER NOT NULL DEFAULT 1,
-                FOREIGN KEY (student_id) REFERENCES students(student_id)
-            )
-        """)
-        add_missing_columns(conn, "student_accounts", {
-            "created_at": "TEXT",
-            "is_active": "INTEGER NOT NULL DEFAULT 1"
-        })
-
-        # HOD accounts used by the HOD login and Admin HOD Management pages.
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS hods (
-                hod_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                full_name TEXT NOT NULL,
-                department TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                is_active INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        add_missing_columns(conn, "hods", {
-            "department": "TEXT",
-            "is_active": "INTEGER NOT NULL DEFAULT 1",
-            "created_at": "TEXT"
-        })
-
-        # Audit trail used when HOD accounts are created/activated/deactivated.
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS audit_logs (
-                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                actor_role TEXT NOT NULL,
-                actor_id TEXT NOT NULL,
-                action TEXT NOT NULL,
-                target_type TEXT,
-                target_id TEXT,
-                details TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        add_missing_columns(conn, "audit_logs", {
-            "actor_role": "TEXT",
-            "actor_id": "TEXT",
-            "action": "TEXT",
-            "target_type": "TEXT",
-            "target_id": "TEXT",
-            "details": "TEXT",
-            "created_at": "TEXT"
-        })
-
-        # The HOD page expects a departments.department_name column.
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS departments (
-                department_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                department_name TEXT NOT NULL UNIQUE
-            )
-        """)
-        department_columns = {
-            row[1] for row in conn.execute("PRAGMA table_info(departments)").fetchall()
-        }
-        if "department_name" not in department_columns:
-            raise RuntimeError(
-                "The existing departments table has no department_name column. "
-                "Please check its schema before continuing."
-            )
-
-        # Populate only missing department names from existing records.
-        conn.execute("""
-            INSERT OR IGNORE INTO departments (department_name)
-            SELECT DISTINCT TRIM(department)
-            FROM students
-            WHERE department IS NOT NULL AND TRIM(department) != ''
-        """)
-        conn.execute("""
-            INSERT OR IGNORE INTO departments (department_name)
-            SELECT DISTINCT TRIM(department)
-            FROM subjects
-            WHERE department IS NOT NULL AND TRIM(department) != ''
-        """)
-
-        # Ensure section exists only after create_tables() has created sessions.
-        session_columns = {
-            row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
-        }
-        if "section" not in session_columns:
-            conn.execute("ALTER TABLE sessions ADD COLUMN section TEXT")
-
+            # Insert only department names absent from the migrated department list.
+            cur.execute("""
+                INSERT INTO departments (department_name)
+                SELECT DISTINCT TRIM(department)
+                FROM students
+                WHERE department IS NOT NULL AND TRIM(department) <> ''
+                ON CONFLICT (department_name) DO NOTHING
+            """)
+            cur.execute("""
+                INSERT INTO departments (department_name)
+                SELECT DISTINCT TRIM(department)
+                FROM subjects
+                WHERE department IS NOT NULL AND TRIM(department) <> ''
+                ON CONFLICT (department_name) DO NOTHING
+            """)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -246,7 +145,7 @@ def initialize_role_tables():
         conn.close()
 
 
-# IMPORTANT: create core tables before role tables/migrations.
+# The database module validates that the migrated Supabase tables exist.
 create_tables()
 initialize_role_tables()
 
@@ -357,9 +256,9 @@ def identify_student_from_frame(frame, department, semester, section):
     students = fetch_data("""
         SELECT student_id, name, face_embedding
         FROM students
-        WHERE department = ?
-          AND semester = ?
-          AND section = ?
+        WHERE department = %s
+          AND semester = %s
+          AND section = %s
           AND face_embedding IS NOT NULL
           AND face_embedding != ''
     """, (department, semester, section))
@@ -465,7 +364,7 @@ def save_session_attendance(session_id, student_id, department, semester, sectio
             SELECT se.section, su.department, su.semester
             FROM sessions se
             JOIN subjects su ON su.subject_id = se.subject_id
-            WHERE se.session_id = ?
+            WHERE se.session_id = %s
         """, (session_id,)).fetchone()
 
         if not session_row:
@@ -477,10 +376,10 @@ def save_session_attendance(session_id, student_id, department, semester, sectio
         eligible_student = conn.execute("""
             SELECT 1
             FROM students
-            WHERE student_id = ?
-              AND department = ?
-              AND semester = ?
-              AND section = ?
+            WHERE student_id = %s
+              AND department = %s
+              AND semester = %s
+              AND section = %s
             LIMIT 1
         """, (student_id, department, semester, section)).fetchone()
 
@@ -489,7 +388,7 @@ def save_session_attendance(session_id, student_id, department, semester, sectio
 
         existing = conn.execute("""
             SELECT 1 FROM attendance
-            WHERE session_id = ? AND student_id = ?
+            WHERE session_id = %s AND student_id = %s
             LIMIT 1
         """, (session_id, student_id)).fetchone()
 
@@ -498,9 +397,10 @@ def save_session_attendance(session_id, student_id, department, semester, sectio
 
         marked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cursor = conn.execute("""
-            INSERT OR IGNORE INTO attendance
+            INSERT INTO attendance
             (session_id, student_id, status, marked_at)
-            VALUES (?, ?, 'Present', ?)
+            VALUES (%s, %s, 'Present', %s)
+            ON CONFLICT (session_id, student_id) DO NOTHING
         """, (session_id, student_id, marked_at))
         conn.commit()
         return cursor.rowcount == 1
@@ -551,7 +451,7 @@ if st.session_state["user_role"] is None:
                 row = conn.execute("""
                     SELECT hod_id, full_name, department, password_hash
                     FROM hods
-                    WHERE username = ? AND is_active = 1
+                    WHERE username = %s AND is_active = 1
                 """, (login_username.strip(),)).fetchone()
             finally:
                 conn.close()
@@ -569,7 +469,7 @@ if st.session_state["user_role"] is None:
             try:
                 row = conn.execute("""
                     SELECT teacher_id, full_name, password_hash
-                    FROM teachers WHERE username = ? AND is_active = 1
+                    FROM teachers WHERE username = %s AND is_active = 1
                 """, (login_username.strip(),)).fetchone()
             finally:
                 conn.close()
@@ -588,7 +488,7 @@ if st.session_state["user_role"] is None:
                     SELECT s.student_id, s.name, sa.password_hash
                     FROM student_accounts sa
                     JOIN students s ON s.student_id = sa.student_id
-                    WHERE sa.student_id = ? AND sa.is_active = 1
+                    WHERE sa.student_id = %s AND sa.is_active = 1
                 """, (login_username.strip(),)).fetchone()
             finally:
                 conn.close()
@@ -661,7 +561,7 @@ if page == "Student Dashboard" and st.session_state["user_role"] == "student":
     sid = st.session_state["student_id"]
     student = fetch_data("""
         SELECT student_id, name, department, semester, section
-        FROM students WHERE student_id = ?
+        FROM students WHERE student_id = %s
     """, (sid,))
 
     if student.empty:
@@ -680,10 +580,10 @@ if page == "Student Dashboard" and st.session_state["user_role"] == "student":
                    SUM(CASE WHEN LOWER(COALESCE(a.status, '')) = 'present' THEN 1 ELSE 0 END) AS attended
             FROM subjects su
             LEFT JOIN sessions se
-                   ON se.subject_id = su.subject_id AND se.section = ?
+                   ON se.subject_id = su.subject_id AND se.section = %s
             LEFT JOIN attendance a
-                   ON a.session_id = se.session_id AND a.student_id = ?
-            WHERE su.department = ? AND su.semester = ?
+                   ON a.session_id = se.session_id AND a.student_id = %s
+            WHERE su.department = %s AND su.semester = %s
             GROUP BY su.subject_id, su.subject_name
             ORDER BY su.subject_name
         """, (profile["section"], sid, profile["department"], int(profile["semester"])))
@@ -749,7 +649,7 @@ elif page == "My Attendance History" and st.session_state["user_role"] == "stude
         FROM attendance a
         JOIN sessions se ON se.session_id = a.session_id
         JOIN subjects su ON su.subject_id = se.subject_id
-        WHERE a.student_id = ?
+        WHERE a.student_id = %s
         ORDER BY se.session_date DESC, se.start_time DESC
     """, (sid,))
     if history.empty:
@@ -775,20 +675,20 @@ if page == "HOD Dashboard" and st.session_state["user_role"] == "hod":
     st.caption(f"Department: {dept}")
     try:
         student_count = fetch_data(
-            "SELECT COUNT(*) AS n FROM students WHERE department = ?", (dept,)
+            "SELECT COUNT(*) AS n FROM students WHERE department = %s", (dept,)
         ).iloc[0]["n"]
         teacher_count = fetch_data(
-            "SELECT COUNT(*) AS n FROM teachers WHERE department = ? AND is_active = 1", (dept,)
+            "SELECT COUNT(*) AS n FROM teachers WHERE department = %s AND is_active = 1", (dept,)
         ).iloc[0]["n"]
         subject_count = fetch_data(
-            "SELECT COUNT(*) AS n FROM subjects WHERE department = ?", (dept,)
+            "SELECT COUNT(*) AS n FROM subjects WHERE department = %s", (dept,)
         ).iloc[0]["n"]
         attendance_count = fetch_data("""
             SELECT COUNT(*) AS n
             FROM attendance a
             JOIN sessions se ON se.session_id = a.session_id
             JOIN subjects su ON su.subject_id = se.subject_id
-            WHERE su.department = ?
+            WHERE su.department = %s
         """, (dept,)).iloc[0]["n"]
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Department Students", int(student_count))
@@ -804,7 +704,7 @@ elif page == "Department Teachers" and st.session_state["user_role"] == "hod":
     st.title("👩‍🏫 Department Teachers")
     teachers = fetch_data("""
         SELECT teacher_id, full_name, username, is_active, created_at
-        FROM teachers WHERE department = ? ORDER BY full_name
+        FROM teachers WHERE department = %s ORDER BY full_name
     """, (dept,))
     if teachers.empty:
         st.info("No teachers are currently assigned to this department.")
@@ -816,7 +716,7 @@ elif page == "Department Students" and st.session_state["user_role"] == "hod":
     st.title("🎓 Department Students")
     students = fetch_data("""
         SELECT student_id, name, department, semester, section
-        FROM students WHERE department = ? ORDER BY semester, section, name
+        FROM students WHERE department = %s ORDER BY semester, section, name
     """, (dept,))
     st.metric("Total Students", len(students))
     if students.empty:
@@ -835,7 +735,7 @@ elif page == "Department Subjects" and st.session_state["user_role"] == "hod":
     st.title("📚 Department Subjects")
     subjects = fetch_data("""
         SELECT subject_id, subject_name, department, semester
-        FROM subjects WHERE department = ? ORDER BY semester, subject_name
+        FROM subjects WHERE department = %s ORDER BY semester, subject_name
     """, (dept,))
     if subjects.empty:
         st.info("No subjects found in this department.")
@@ -853,7 +753,7 @@ elif page == "Department Attendance" and st.session_state["user_role"] == "hod":
         JOIN students st ON st.student_id = a.student_id
         JOIN sessions se ON se.session_id = a.session_id
         JOIN subjects su ON su.subject_id = se.subject_id
-        WHERE su.department = ?
+        WHERE su.department = %s
         ORDER BY se.session_date DESC, a.attendance_id DESC
     """, (dept,))
     if records.empty:
@@ -893,7 +793,7 @@ if page == "Teacher Dashboard" and st.session_state["user_role"] == "teacher":
         assigned = fetch_data("""
             SELECT s.subject_id, s.subject_name, s.department, s.semester
             FROM teacher_subjects ts JOIN subjects s ON s.subject_id = ts.subject_id
-            WHERE ts.teacher_id = ? ORDER BY s.semester, s.subject_name
+            WHERE ts.teacher_id = %s ORDER BY s.semester, s.subject_name
         """, (tid,))
         st.metric("My Assigned Subjects", len(assigned))
         if assigned.empty:
@@ -909,7 +809,7 @@ if page == "Teacher Dashboard" and st.session_state["user_role"] == "teacher":
             JOIN sessions se ON se.session_id = a.session_id
             JOIN subjects sub ON sub.subject_id = se.subject_id
             JOIN teacher_subjects ts ON ts.subject_id = sub.subject_id
-            WHERE ts.teacher_id = ? ORDER BY a.attendance_id DESC LIMIT 20
+            WHERE ts.teacher_id = %s ORDER BY a.attendance_id DESC LIMIT 20
         """, (tid,))
         st.subheader("Recent Attendance in My Subjects")
         if recent.empty:
@@ -932,7 +832,7 @@ elif page == "Take Attendance" and st.session_state["user_role"] == "teacher":
         FROM teacher_subjects ts
         JOIN subjects su ON su.subject_id = ts.subject_id
         JOIN sessions se ON se.subject_id = su.subject_id
-        WHERE ts.teacher_id = ?
+        WHERE ts.teacher_id = %s
         ORDER BY se.session_date DESC, se.start_time DESC, se.session_id DESC
     """, (tid,))
 
@@ -974,7 +874,7 @@ elif page == "Take Attendance" and st.session_state["user_role"] == "teacher":
                     conn = get_connection()
                     try:
                         conn.execute(
-                            "UPDATE sessions SET section = ? WHERE session_id = ? AND section IS NULL",
+                            "UPDATE sessions SET section = %s WHERE session_id = %s AND section IS NULL",
                             (section_choice, selected_session_id)
                         )
                         conn.commit()
@@ -1080,10 +980,10 @@ elif page == "Take Attendance" and st.session_state["user_role"] == "teacher":
                    a.status, a.marked_at
             FROM attendance a
             JOIN students s ON s.student_id = a.student_id
-            WHERE a.session_id = ?
-              AND s.department = ?
-              AND s.semester = ?
-              AND s.section = ?
+            WHERE a.session_id = %s
+              AND s.department = %s
+              AND s.semester = %s
+              AND s.section = %s
             ORDER BY a.marked_at DESC
         """, (selected_session_id, selected_department, selected_semester, selected_section))
 
@@ -1101,7 +1001,7 @@ elif page == "My Subjects" and st.session_state["user_role"] == "teacher":
         assigned = fetch_data("""
             SELECT s.subject_id, s.subject_name, s.department, s.semester
             FROM teacher_subjects ts JOIN subjects s ON s.subject_id = ts.subject_id
-            WHERE ts.teacher_id = ? ORDER BY s.semester, s.subject_name
+            WHERE ts.teacher_id = %s ORDER BY s.semester, s.subject_name
         """, (st.session_state["teacher_id"],))
         if assigned.empty:
             st.info("No subjects assigned yet. Contact the admin.")
@@ -1122,7 +1022,7 @@ elif page == "My Attendance Reports" and st.session_state["user_role"] == "teach
             JOIN sessions se ON se.session_id = a.session_id
             JOIN subjects sub ON sub.subject_id = se.subject_id
             JOIN teacher_subjects ts ON ts.subject_id = sub.subject_id
-            WHERE ts.teacher_id = ? ORDER BY a.attendance_id DESC
+            WHERE ts.teacher_id = %s ORDER BY a.attendance_id DESC
         """, (st.session_state["teacher_id"],))
         if records.empty:
             st.info("No attendance records found for your assigned subjects.")
@@ -1179,21 +1079,22 @@ elif page == "HOD Management" and st.session_state["user_role"] == "admin":
                     cur = conn.cursor()
                     cur.execute("""
                         INSERT INTO hods (username, full_name, department, password_hash)
-                        VALUES (?, ?, ?, ?)
+                        VALUES (%s, %s, %s, %s)
+                        RETURNING hod_id
                     """, (
                         hod_username.strip(), hod_name.strip(),
                         hod_department, hash_password(hod_password)
                     ))
-                    hod_id_new = cur.lastrowid
+                    hod_id_new = cur.fetchone()[0]
                     cur.execute("""
                         INSERT INTO audit_logs
                         (actor_role, actor_id, action, target_type, target_id, details)
-                        VALUES ('admin', 'admin', 'CREATE_HOD', 'hod', ?, ?)
+                        VALUES ('admin', 'admin', 'CREATE_HOD', 'hod', %s, %s)
                     """, (str(hod_id_new), f"Created HOD for department {hod_department}"))
                     conn.commit()
                     st.success("HOD account created successfully.")
                     st.rerun()
-                except sqlite3.IntegrityError:
+                except psycopg.IntegrityError:
                     st.error("This HOD username already exists.")
                 except Exception as error:
                     st.error(f"Could not create HOD account: {error}")
@@ -1219,17 +1120,17 @@ elif page == "HOD Management" and st.session_state["user_role"] == "admin":
         selected_hod_label = st.selectbox("Select HOD account to update", list(account_options))
         selected_hod_id = account_options[selected_hod_label]
         selected_status = int(fetch_data(
-            "SELECT is_active FROM hods WHERE hod_id = ?", (selected_hod_id,)
+            "SELECT is_active FROM hods WHERE hod_id = %s", (selected_hod_id,)
         ).iloc[0]["is_active"])
         if selected_status:
             if st.button("Deactivate Selected HOD", type="secondary"):
                 conn = get_connection()
                 try:
-                    conn.execute("UPDATE hods SET is_active = 0 WHERE hod_id = ?", (selected_hod_id,))
+                    conn.execute("UPDATE hods SET is_active = 0 WHERE hod_id = %s", (selected_hod_id,))
                     conn.execute("""
                         INSERT INTO audit_logs
                         (actor_role, actor_id, action, target_type, target_id, details)
-                        VALUES ('admin', 'admin', 'DEACTIVATE_HOD', 'hod', ?, 'HOD account deactivated')
+                        VALUES ('admin', 'admin', 'DEACTIVATE_HOD', 'hod', %s, 'HOD account deactivated')
                     """, (str(selected_hod_id),))
                     conn.commit()
                     st.success("HOD account deactivated.")
@@ -1240,11 +1141,11 @@ elif page == "HOD Management" and st.session_state["user_role"] == "admin":
             if st.button("Activate Selected HOD", type="primary"):
                 conn = get_connection()
                 try:
-                    conn.execute("UPDATE hods SET is_active = 1 WHERE hod_id = ?", (selected_hod_id,))
+                    conn.execute("UPDATE hods SET is_active = 1 WHERE hod_id = %s", (selected_hod_id,))
                     conn.execute("""
                         INSERT INTO audit_logs
                         (actor_role, actor_id, action, target_type, target_id, details)
-                        VALUES ('admin', 'admin', 'ACTIVATE_HOD', 'hod', ?, 'HOD account activated')
+                        VALUES ('admin', 'admin', 'ACTIVATE_HOD', 'hod', %s, 'HOD account activated')
                     """, (str(selected_hod_id),))
                     conn.commit()
                     st.success("HOD account activated.")
@@ -1289,7 +1190,7 @@ elif page == "Student Account Management" and st.session_state["user_role"] == "
                 try:
                     conn.execute("""
                         INSERT INTO student_accounts (student_id, password_hash, is_active)
-                        VALUES (?, ?, 1)
+                        VALUES (%s, %s, 1)
                         ON CONFLICT(student_id) DO UPDATE SET
                             password_hash = excluded.password_hash,
                             is_active = 1
@@ -1323,12 +1224,12 @@ elif page == "Teacher Management" and st.session_state["user_role"] == "admin":
             try:
                 conn.execute("""
                     INSERT INTO teachers (username, full_name, password_hash)
-                    VALUES (?, ?, ?)
+                    VALUES (%s, %s, %s)
                 """, (teacher_username.strip(), teacher_name.strip(), hash_password(teacher_password)))
                 conn.commit()
                 st.success("Teacher account created successfully.")
                 st.rerun()
-            except sqlite3.IntegrityError:
+            except psycopg.IntegrityError:
                 st.error("That teacher username already exists.")
             except Exception as error:
                 st.error(f"Could not create teacher: {error}")
@@ -1367,8 +1268,9 @@ elif page == "Subject Assignment" and st.session_state["user_role"] == "admin":
                 conn = get_connection()
                 try:
                     conn.execute("""
-                        INSERT OR IGNORE INTO teacher_subjects (teacher_id, subject_id)
-                        VALUES (?, ?)
+                        INSERT INTO teacher_subjects (teacher_id, subject_id)
+                        VALUES (%s, %s)
+                        ON CONFLICT (teacher_id, subject_id) DO NOTHING
                     """, (teacher_labels[selected_teacher], subject_labels[selected_subject]))
                     conn.commit()
                     st.success("Subject assignment saved.")
@@ -1434,7 +1336,7 @@ if page == "Create Attendance Session" and st.session_state["user_role"] == "adm
                 try:
                     conn.execute("""
                         INSERT INTO sessions (subject_id, session_date, start_time)
-                        VALUES (?, ?, ?)
+                        VALUES (%s, %s, %s)
                     """, (
                         subject_labels[selected_subject_label],
                         session_date.strftime("%Y-%m-%d"),
@@ -1856,7 +1758,7 @@ elif page == "Register Student" and st.session_state["user_role"] == "admin":
                     cursor.execute("""
                         SELECT student_id
                         FROM students
-                        WHERE student_id = ?
+                        WHERE student_id = %s
                     """, (details["student_id"],))
 
                     if cursor.fetchone():
@@ -1953,7 +1855,7 @@ elif page == "Register Student" and st.session_state["user_role"] == "admin":
                                 section,
                                 face_embedding
                             )
-                            VALUES (?, ?, ?, ?, ?, ?)
+                            VALUES (%s, %s, %s, %s, %s, %s)
                         """, (
                             details["student_id"],
                             details["name"],

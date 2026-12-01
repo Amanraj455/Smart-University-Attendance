@@ -1,207 +1,79 @@
 
 import os
-import sqlite3
+import streamlit as st
+import psycopg
 
-# Always use the database file located beside this Python file.
-DB_NAME = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "attendance.db"
-)
+
+REQUIRED_TABLES = {
+    "students",
+    "subjects",
+    "sessions",
+    "attendance",
+    "teachers",
+    "teacher_subjects",
+    "student_accounts",
+    "hods",
+    "audit_logs",
+    "departments",
+}
+
+
+def get_database_url():
+    """Read the Supabase connection URL securely."""
+    url = os.getenv("SUPABASE_DB_URL")
+
+    if not url:
+        try:
+            url = st.secrets["SUPABASE_DB_URL"]
+        except (KeyError, FileNotFoundError):
+            url = None
+
+    if not url:
+        raise RuntimeError(
+            "SUPABASE_DB_URL is missing. "
+            "Configure it in Streamlit Cloud Secrets."
+        )
+
+    return url
 
 
 def get_connection():
-    conn = sqlite3.connect(DB_NAME, timeout=30)
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-
-def add_missing_columns(cursor, table_name, columns):
-    """Safely add missing columns without deleting existing records."""
-    existing = {
-        row[1]
-        for row in cursor.execute(
-            f"PRAGMA table_info({table_name})"
-        ).fetchall()
-    }
-
-    for column_name, column_definition in columns.items():
-        if column_name not in existing:
-            cursor.execute(
-                f"ALTER TABLE {table_name} "
-                f"ADD COLUMN {column_name} {column_definition}"
-            )
+    """Create a PostgreSQL connection to Supabase."""
+    return psycopg.connect(
+        get_database_url(),
+        connect_timeout=20
+    )
 
 
 def create_tables():
+    """
+    Verify the existing migrated Supabase tables.
+    Does not drop, recreate, or delete any records.
+    """
     conn = get_connection()
 
     try:
-        cursor = conn.cursor()
+        with conn.cursor() as cursor:
+            cursor.execute("""
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = 'public'
+            """)
 
-        # ----------------------------------
-        # STUDENTS
-        # ----------------------------------
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS students (
-                student_id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                department TEXT NOT NULL,
-                semester INTEGER NOT NULL,
-                section TEXT,
-                face_embedding TEXT
+            existing_tables = {
+                row[0] for row in cursor.fetchall()
+            }
+
+        missing_tables = REQUIRED_TABLES - existing_tables
+
+        if missing_tables:
+            raise RuntimeError(
+                "Missing Supabase tables: "
+                + ", ".join(sorted(missing_tables))
             )
-        """)
-
-        add_missing_columns(cursor, "students", {
-            "section": "TEXT",
-            "face_embedding": "TEXT"
-        })
-
-        # ----------------------------------
-        # SUBJECTS
-        # ----------------------------------
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS subjects (
-                subject_id TEXT PRIMARY KEY,
-                subject_name TEXT NOT NULL,
-                department TEXT NOT NULL,
-                semester INTEGER NOT NULL
-            )
-        """)
-
-        # ----------------------------------
-        # SESSIONS
-        # ----------------------------------
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS sessions (
-                session_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                subject_id TEXT NOT NULL,
-                session_date TEXT NOT NULL,
-                start_time TEXT NOT NULL,
-                section TEXT,
-                FOREIGN KEY (subject_id)
-                    REFERENCES subjects(subject_id)
-            )
-        """)
-
-        add_missing_columns(cursor, "sessions", {
-            "section": "TEXT"
-        })
-
-        # ----------------------------------
-        # ATTENDANCE
-        # ----------------------------------
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS attendance (
-                attendance_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id INTEGER NOT NULL,
-                student_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                marked_at TEXT NOT NULL,
-                UNIQUE(session_id, student_id),
-                FOREIGN KEY (session_id)
-                    REFERENCES sessions(session_id),
-                FOREIGN KEY (student_id)
-                    REFERENCES students(student_id)
-            )
-        """)
-
-        # ----------------------------------
-        # TEACHERS
-        # ----------------------------------
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS teachers (
-                teacher_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                full_name TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                department TEXT NOT NULL DEFAULT 'Unassigned',
-                is_active INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-
-        add_missing_columns(cursor, "teachers", {
-            "department": "TEXT NOT NULL DEFAULT 'Unassigned'",
-            "is_active": "INTEGER NOT NULL DEFAULT 1",
-            "created_at": "TEXT"
-        })
-
-        # ----------------------------------
-        # TEACHER SUBJECT ASSIGNMENTS
-        # ----------------------------------
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS teacher_subjects (
-                teacher_id INTEGER NOT NULL,
-                subject_id TEXT NOT NULL,
-                assigned_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (teacher_id, subject_id),
-                FOREIGN KEY (teacher_id)
-                    REFERENCES teachers(teacher_id),
-                FOREIGN KEY (subject_id)
-                    REFERENCES subjects(subject_id)
-            )
-        """)
-
-        # ----------------------------------
-        # STUDENT LOGIN ACCOUNTS
-        # ----------------------------------
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS student_accounts (
-                student_id TEXT PRIMARY KEY,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                is_active INTEGER NOT NULL DEFAULT 1,
-                FOREIGN KEY (student_id)
-                    REFERENCES students(student_id)
-                    ON DELETE CASCADE
-            )
-        """)
-
-        add_missing_columns(cursor, "student_accounts", {
-            "is_active": "INTEGER NOT NULL DEFAULT 1",
-            "created_at": "TEXT"
-        })
-
-        # ----------------------------------
-        # HOD ACCOUNTS
-        # ----------------------------------
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS hods (
-                hod_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                full_name TEXT NOT NULL,
-                department TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                is_active INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-
-        add_missing_columns(cursor, "hods", {
-            "department": "TEXT",
-            "is_active": "INTEGER NOT NULL DEFAULT 1",
-            "created_at": "TEXT"
-        })
-
-        # ----------------------------------
-        # AUDIT LOGS
-        # ----------------------------------
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS audit_logs (
-                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                actor_role TEXT NOT NULL,
-                actor_id TEXT NOT NULL,
-                action TEXT NOT NULL,
-                target_type TEXT,
-                target_id TEXT,
-                details TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
 
         conn.commit()
-        print("Database initialization completed successfully.")
+        print("Supabase connection and table verification successful.")
 
     except Exception:
         conn.rollback()

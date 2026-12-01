@@ -10,3 +10,4 @@ tf-keras==2.21.0
 keras==3.15.1
 retina-face==0.0.18
 mediapipe==0.10.35
+psycopg[binary]>=3.2,<4
