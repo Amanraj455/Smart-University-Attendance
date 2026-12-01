@@ -128,13 +128,21 @@ def initialize_role_tables():
             )
         """)
 
-        # Store the class section against each attendance session.
-        # Existing sessions remain valid and can be assigned a section by the teacher.
+                # Safely add section column without affecting existing sessions.
         session_columns = {
-            row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+            row[1] for row in conn.execute(
+                "PRAGMA table_info(sessions)"
+            ).fetchall()
         }
+
         if "section" not in session_columns:
-            conn.execute("ALTER TABLE sessions ADD COLUMN section TEXT")
+            try:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN section TEXT"
+                )
+            except sqlite3.OperationalError as error:
+                if "duplicate column name" not in str(error).lower():
+                    raise
 
         conn.commit()
     finally:
